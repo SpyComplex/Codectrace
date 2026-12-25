@@ -38,7 +38,7 @@ enum {
 };
 enum { LONG, START, SHORT, STOP, UNKNOWN };
 
-static float window[512], bank[32][64], sine_mdct[18][36], alias_s[8], alias_a[8];
+static float window[512], bank[32][64], fold[36][32], dct[18][18], alias_s[8], alias_a[8];
 static float slope[4][36], long_cos[18][36], short_mdct[6][12];
 static double scale;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
@@ -53,10 +53,7 @@ static void setup(void) {
   for (int k = 0; k < 32; k++)
     for (int i = 0; i < 64; i++) bank[k][i] = cos((2 * k + 1) * (i - 16) * M_PI / 64);
   for (int i = 0; i < 18; i++)
-    for (int t = 0; t < 36; t++) {
-      long_cos[i][t] = cos(M_PI / 72 * (2 * t + 19) * (2 * i + 1));
-      sine_mdct[i][t] = sin(M_PI / 36 * (t + .5)) * cos(M_PI / 72 * (2 * t + 19) * (2 * i + 1));
-    }
+    for (int t = 0; t < 36; t++) long_cos[i][t] = cos(M_PI / 72 * (2 * t + 19) * (2 * i + 1));
   for (int i = 0; i < 6; i++)
     for (int t = 0; t < 12; t++) short_mdct[i][t] = sin(M_PI / 12 * (t + .5)) * cos(M_PI / 24 * (2 * t + 7) * (2 * i + 1));
   for (int t = 0; t < 36; t++) {
@@ -71,6 +68,10 @@ static void setup(void) {
   }
   // This scale keeps white noise at its level, so limits can be given in units of the 16-bit input.
   scale = sqrt(64. / 18);
+  for (int t = 0; t < 36; t++) // window, scale, and the inversion of the odd bands
+    for (int k = 0; k < 32; k++) fold[t][k] = (k & t & 1 ? -scale : scale) * sin(M_PI / 36 * (t + .5));
+  for (int i = 0; i < 18; i++)
+    for (int t = 0; t < 18; t++) dct[i][t] = cos(M_PI / 72 * (2 * i + 1) * (2 * t + 1));
 }
 
 static int compare(const void *a, const void *b) {
@@ -110,16 +111,28 @@ static void band_input(float (*slots)[32], int k, float *z) { // 36 steps of one
   for (int t = 0; t < 36; t++) z[t] = k & t & 1 ? -slots[t][k] : slots[t][k];
 }
 
-static void long_block(float (*slots)[32], float *o) { // the usual block type, written for speed
-  for (int k = 0; k < 32; k++) {
-    float z[36];
-    band_input(slots, k, z);
-    for (int i = 0; i < 18; i++) {
-      float s = 0;
-      for (int t = 0; t < 36; t++) s += z[t] * sine_mdct[i][t];
-      o[k * 18 + i] = s * scale;
+typedef float Eight __attribute__((vector_size(32), aligned(4), may_alias)); // eight bands
+
+// The usual block type, written for speed: eight bands at once, and 36 steps folded into 18 before the transform.
+static void long_block(float (*slots)[32], float *restrict o) {
+  float v[18][32];
+  for (int k = 0; k < 32; k += 8) {
+    Eight in[18];
+#define AT(t) (*(const Eight *)&slots[t][k] * *(const Eight *)&fold[t][k])
+    for (int i = 0; i < 9; i++) {
+      in[i] = -AT(26 - i) - AT(27 + i);
+      in[9 + i] = AT(i) - AT(17 - i);
+    }
+#undef AT
+    for (int i = 0; i < 18; i += 6) { // six lines at once keep both multipliers of the processor busy
+      Eight s[6] = {0};
+      for (int t = 0; t < 18; t++)
+        for (int j = 0; j < 6; j++) s[j] += in[t] * dct[i + j][t];
+      for (int j = 0; j < 6; j++) *(Eight *)&v[i + j][k] = s[j];
     }
   }
+  for (int k = 0; k < 32; k++)
+    for (int i = 0; i < 18; i++) o[k * 18 + i] = v[i][k];
   reduce_alias(o);
 }
 
@@ -151,27 +164,19 @@ typedef double Counts[LEVELS][LINES]; // per near-zero limit and alignment
 
 // Counts the candidates (lines beside active ones) and the near-zeros among them, for each limit.
 static void count(const float *o, int off, Counts zeros, Counts candidates, Counts group) {
-  float square[LINES], near[LINES], a[LINES];
-  for (int i = 0; i < LINES; i++) {
-    square[i] = o[i] * o[i];
-    a[i] = fabsf(o[i]);
-  }
-  for (int i = 20; i < 560; i++) { // energy of the 17 lines around i. No running sum: it keeps residue from loud bass
-    float s = 0;
-    for (int j = -8; j <= 8; j++) s += square[i + j];
-    near[i] = s;
-  }
-  for (int k = 0; k < LEVELS; k++) {
-    float limit = 1 << k, active = 17 * 64 * limit * limit;
-    int n = 0, m = 0;
-    for (int i = 20; i < 560; i++) {
-      n += near[i] >= active;
-      m += (near[i] >= active) & (a[i] < limit);
-    }
-    if (!n) break;
-    candidates[k][off] += n;
-    zeros[k][off] += m;
-    group[k][off] += m;
+  float two[LINES], four[LINES], eight[LINES], near[LINES];
+  int n[LEVELS] = {0}, m[LEVELS] = {0};
+  // The energy of the 17 lines around i, by doubling. No running sum: it keeps residue from loud bass.
+  for (int i = 12; i < 567; i++) two[i] = o[i] * o[i] + o[i + 1] * o[i + 1];
+  for (int i = 12; i < 565; i++) four[i] = two[i] + two[i + 2];
+  for (int i = 12; i < 561; i++) eight[i] = four[i] + four[i + 4];
+  // Active: at least 17 * 64 * limit * limit.
+  for (int i = 20; i < 560; i++) near[i] = (eight[i - 8] + eight[i] + o[i + 8] * o[i + 8]) * (8 / 17.f);
+  count_near_zeros(o, near, 20, 560, n, m);
+  for (int k = 0; k < LEVELS && n[k]; k++) {
+    candidates[k][off] += n[k];
+    zeros[k][off] += m[k];
+    group[k][off] += m[k];
   }
 }
 

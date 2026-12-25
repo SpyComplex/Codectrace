@@ -53,8 +53,10 @@ and tta. It does a check of many files at the same time, and shows the results i
 To see only the lossy files, use `./codectrace Music | grep LOSSY`. With `--json`, each file gives one line with its name in
 `file`. If the tool cannot examine a file, it shows an error for that file and continues. Then the exit status is 1.
 
-On a processor with 6 cores and 12 threads (Ryzen 5 5600X), this takes approximately 1.2 seconds for each clean track, thus
-21 minutes for 1000 tracks. Lossy tracks are faster. `--scan` takes approximately 6 seconds for each track.
+The normal check examines a fixed number of positions. Thus its time does not change with the length of the track. On a
+processor with 6 cores and 12 threads (Ryzen 5 5600X), it takes approximately 0.7 seconds for each clean track in a folder,
+thus 12 minutes for 1000 tracks. Lossy tracks are faster. `--scan` examines the full track. It takes approximately 1 second
+for each minute of audio.
 
 ## How the normal check operates
 

@@ -119,5 +119,8 @@ double votes_sigma(double log10p); // the same chance in standard deviations, on
 // Adds up parts for each alignment c: e[part * stride + c]. Each alignment loses its `drop` best parts, so that one odd
 // moment (a click, for example) cannot decide the result.
 void trimmed_sum(const double *e, int parts, int stride, int count, int drop, double *out);
+// Counts lines from..to-1 with an energy of at least 512 * T * T beside them, and those among them with a value below T, for
+// T = 1, 2 .. 64. At most 1024 lines. Entries after the first empty one are not written.
+void count_near_zeros(const float *o, const float *beside, int from, int to, int *candidates, int *near_zeros);
 
 #endif

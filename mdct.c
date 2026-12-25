@@ -43,10 +43,6 @@ static void make_window(const Shape *s, float *w) {
     w[i] = w[2 * N - 1 - i] = v;
   }
 }
-static int cmp(const void *a, const void *b) {
-  double d = *(double *)a - *(double *)b;
-  return d < 0 ? -1 : d > 0;
-}
 pthread_mutex_t plan_lock = PTHREAD_MUTEX_INITIALIZER; // FFTW planning is not thread-safe
 
 void trimmed_sum(const double *e, int parts, int stride, int count, int drop, double *out) {
@@ -70,7 +66,8 @@ enum { Q = 7 }; // near-zero thresholds 1, 2 .. 64 LSB: added noise lifts the ze
 typedef struct {
   const Shape *s;
   const Source *src;
-  float *w, *pcm, *in, *x[2], *o[4], (*z)[2], (*twiddle)[2]; // x: left, right. o: left, right, mid, side
+  float *w, *pcm, *in, *x[2], *o[4]; // x: left, right. o: left, right, mid, side
+  float (*z)[2], (*spectrum)[2], *cosine, *sine;
   fftwf_plan plan;
   int *zeros, *total;
   double *share, *q;
@@ -88,7 +85,9 @@ static void ctx_open(Ctx *c, const Source *src, int shape) {
   for (int i = 0; i < 2; i++) c->x[i] = malloc(12 * N);
   for (int i = 0; i < 4; i++) c->o[i] = malloc(4 * N);
   c->z = fftwf_malloc(4 * N);
-  c->twiddle = malloc(4 * N);
+  c->spectrum = fftwf_malloc(4 * N);
+  c->cosine = malloc(2 * N);
+  c->sine = malloc(2 * N);
   c->zeros = malloc(4 * Q * N);
   c->total = malloc(4 * Q * N);
   c->share = malloc(8 * Q * s->step);
@@ -96,11 +95,11 @@ static void ctx_open(Ctx *c, const Source *src, int shape) {
   make_window(s, c->w);
   for (int i = 0; i < N / 2; i++) { // applied before and after the FFT; the scale keeps white noise at its level
     double angle = -M_PI * (8 * i + 1) / (8 * N), scale = pow(2. / N, .25);
-    c->twiddle[i][0] = scale * cos(angle);
-    c->twiddle[i][1] = scale * sin(angle);
+    c->cosine[i] = scale * cos(angle);
+    c->sine[i] = scale * sin(angle);
   }
   pthread_mutex_lock(&plan_lock);
-  c->plan = fftwf_plan_dft_1d(N / 2, c->z, c->z, FFTW_FORWARD, FFTW_ESTIMATE);
+  c->plan = fftwf_plan_dft_1d(N / 2, c->z, c->spectrum, FFTW_FORWARD, FFTW_ESTIMATE);
   pthread_mutex_unlock(&plan_lock);
 }
 static void ctx_close(Ctx *c) {
@@ -108,61 +107,83 @@ static void ctx_close(Ctx *c) {
   fftwf_destroy_plan(c->plan);
   pthread_mutex_unlock(&plan_lock);
   fftwf_free(c->z);
+  fftwf_free(c->spectrum);
   free(c->w);
   free(c->pcm);
   free(c->in);
   for (int i = 0; i < 2; i++) free(c->x[i]);
   for (int i = 0; i < 4; i++) free(c->o[i]);
-  free(c->twiddle);
+  free(c->cosine);
+  free(c->sine);
   free(c->zeros);
   free(c->total);
   free(c->share);
   free(c->q);
 }
 // The transform of one block (a DCT-IV) by a complex FFT of half the length, which FFTW does much faster than its own
-// DCT-IV.
-static void transform(Ctx *c, const float *u, float *out) {
+// DCT-IV. Only the first `lines` lines are written. The loops are kept simple, so that the compiler can vectorise them.
+static void transform(Ctx *c, const float *restrict u, float *restrict out, int lines) {
   int N = c->s->hop, h = N / 2;
-  const float *w = c->w;
-  float *in = c->in, (*z)[2] = c->z, (*tw)[2] = c->twiddle;
-  for (int i = 0; i < h; i++) { // fold two hops into one
+  const float *restrict w = c->w, *restrict co = c->cosine, *restrict si = c->sine;
+  float *restrict in = c->in, (*restrict z)[2] = c->z, (*restrict y)[2] = c->spectrum;
+  for (int i = 0; i < h; i++) // fold two hops into one
     in[i] = -u[3 * h - 1 - i] * w[3 * h - 1 - i] - u[3 * h + i] * w[3 * h + i];
-    in[h + i] = u[i] * w[i] - u[N - 1 - i] * w[N - 1 - i];
-  }
+  for (int i = 0; i < h; i++) in[h + i] = u[i] * w[i] - u[N - 1 - i] * w[N - 1 - i];
   for (int i = 0; i < h; i++) {
     float a = in[2 * i], b = in[N - 1 - 2 * i];
-    z[i][0] = a * tw[i][0] - b * tw[i][1];
-    z[i][1] = a * tw[i][1] + b * tw[i][0];
+    z[i][0] = a * co[i] - b * si[i];
+    z[i][1] = a * si[i] + b * co[i];
   }
   fftwf_execute(c->plan);
-  for (int i = 0; i < h; i++) {
-    out[2 * i] = z[i][0] * tw[i][0] - z[i][1] * tw[i][1];
-    out[N - 1 - 2 * i] = -z[i][0] * tw[i][1] - z[i][1] * tw[i][0];
+  for (int i = 0; i < (lines + 1) / 2; i++) {
+    int j = h - 1 - i;
+    out[2 * i] = y[i][0] * co[i] - y[i][1] * si[i];
+    out[2 * i + 1] = -y[j][0] * si[j] - y[j][1] * co[j];
+  }
+}
+// All limits are powers of two, so the exponents of the floats are enough to compare.
+void count_near_zeros(const float *o, const float *beside, int from, int to, int *candidates, int *near_zeros) {
+  signed char energy[1152], value[1152];
+  for (int i = from; i < to; i++) {
+    union {
+      float f;
+      int bits;
+    } e = {beside[i]}, a = {o[i]};
+    energy[i] = (e.bits >> 23) - 127;
+    value[i] = (a.bits >> 23 & 255) - 127;
+  }
+  for (int i = to; i < to + 128; i++) energy[i] = -127; // the last group may be a partial one
+  for (int k = 0; k < 7; k++) {
+    signed char limit = 9 + 2 * k, T = k;
+    int n = 0, m = 0;
+    for (int at = from; at < to; at += 128) { // totals in bytes: 32 lines at a time
+      unsigned char bn = 0, bm = 0;
+      for (int i = at; i < at + 128; i++) {
+        bn += energy[i] >= limit;
+        bm += (energy[i] >= limit) & (value[i] < T);
+      }
+      n += bn;
+      m += bm;
+    }
+    if (!n) break;
+    candidates[k] = n;
+    near_zeros[k] = m;
   }
 }
 // Counts the candidates and the near-zeros among them, for each threshold. A candidate has active neighbours on both sides
 // (8 below, 8 above). With one side enough, the edge of a steep low-pass looks like rounding.
 static void count(const float *o, int top, int *near_zeros, int *candidates, int stride) {
-  float sum[1024], e[1024], a[1024];
-  for (int i = 12; i < top + 1; i++) { // 8 lines from i. No running sum: it keeps residue from loud bass
-    float s = 0;
-    for (int j = 0; j < 8; j++) s += o[i + j] * o[i + j];
-    sum[i] = s;
-  }
-  for (int i = 20; i < top; i++) {
-    e[i] = sum[i - 8] < sum[i + 1] ? sum[i - 8] : sum[i + 1];
-    a[i] = fabsf(o[i]);
-  }
-  for (int k = 0; k < Q; k++) {
-    float T = 1 << k, limit = 8 * 64 * T * T;
-    int n = 0, m = 0;
-    for (int i = 20; i < top; i++) {
-      n += e[i] >= limit;
-      m += (e[i] >= limit) & (a[i] < T);
-    }
-    if (!n) break;
-    candidates[k * stride] += n;
-    near_zeros[k * stride] += m;
+  float pair[1024], four[1024], sum[1024], e[1024];
+  int n[Q] = {0}, m[Q] = {0};
+  // The energy of 8 lines from i, by doubling. No running sum: it keeps residue from loud bass.
+  for (int i = 12; i < top + 7; i++) pair[i] = o[i] * o[i] + o[i + 1] * o[i + 1];
+  for (int i = 12; i < top + 5; i++) four[i] = pair[i] + pair[i + 2];
+  for (int i = 12; i < top + 1; i++) sum[i] = four[i] + four[i + 4];
+  for (int i = 20; i < top; i++) e[i] = sum[i - 8] < sum[i + 1] ? sum[i - 8] : sum[i + 1];
+  count_near_zeros(o, e, 20, top, n, m);
+  for (int k = 0; k < Q && n[k]; k++) {
+    candidates[k * stride] += n[k];
+    near_zeros[k * stride] += m[k];
   }
 }
 // One block at every alignment. share[k][c]: near-zero share of alignment c at threshold k (best grid jump, if the grid can
@@ -178,9 +199,9 @@ static void frame(Ctx *c, long st) {
   for (int d = 0; d < N; d++) {
     float *l = c->o[0], *r = c->o[1], *mid = c->o[2], *side = c->o[3];
     int off = (st + d) % N;
-    transform(c, c->x[0] + d, l);
-    transform(c, c->x[1] + d, r);
-    for (int i = 0; i < N; i++) { // the transform is linear, so mid and side need none of their own
+    transform(c, c->x[0] + d, l, top + 8);
+    transform(c, c->x[1] + d, r, top + 8);
+    for (int i = 0; i < top + 8; i++) { // the transform is linear, so mid and side need none of their own
       mid[i] = (l[i] + r[i]) * (float)M_SQRT1_2;
       side[i] = (l[i] - r[i]) * (float)M_SQRT1_2;
     }
@@ -203,6 +224,26 @@ static void frame(Ctx *c, long st) {
     }
   }
 }
+// Partial sort: puts the value at q[k] that a full sort would put there, with no larger one before it
+// and no smaller one after it.
+static void select_place(double *q, int lo, int hi, int k) {
+  while (lo < hi) {
+    double p = q[(lo + hi) / 2];
+    int i = lo, j = hi;
+    while (i <= j) {
+      while (q[i] < p) i++;
+      while (q[j] > p) j--;
+      if (i <= j) {
+        double t = q[i];
+        q[i++] = q[j];
+        q[j--] = t;
+      }
+    }
+    if (k <= j) hi = j;
+    else if (k >= i) lo = i;
+    else return;
+  }
+}
 static double strongest(const double *r, double *q, int step, int *at) { // (peak - median) / spread
   int b = 0;
   for (int c = 0; c < step; c++) {
@@ -210,8 +251,11 @@ static double strongest(const double *r, double *q, int step, int *at) { // (pea
     if (r[c] > r[b]) b = c;
   }
   *at = b;
-  qsort(q, step, 8, cmp);
-  return (r[b] - q[step / 2]) / ((q[(int)(step * .841)] - q[(int)(step * .159)]) / 2 + 1e-9);
+  int low = step * .159, mid = step / 2, high = step * .841;
+  select_place(q, 0, step - 1, mid);
+  select_place(q, 0, mid, low);
+  select_place(q, mid, step - 1, high);
+  return (r[b] - q[mid]) / ((q[high] - q[low]) / 2 + 1e-9);
 }
 static double frame_vote(Ctx *c, int *off) {
   double best = 0;
@@ -271,7 +315,7 @@ LossyHit mdct_search(const Source *src, int shape) {
       double v = strongest(r, q, step, &b);
       if (v <= hit.score) continue;
       for (int a = 0; a < step; a++) q[a] = acc[k * step + a];
-      qsort(q, step, 8, cmp);
+      select_place(q, 0, step - 1, step / 2);
       hit.score = v;
       hit.ratio = acc[k * step + b] / (q[step / 2] + 1e-9);
       hit.offset = b;
