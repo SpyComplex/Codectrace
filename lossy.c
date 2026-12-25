@@ -56,11 +56,12 @@ static void *run(void *a) {
     pthread_mutex_unlock(&w->mu);
   }
 }
-// Hits over the threshold first, by ratio: related codecs light up on each other's files, and the ratio is highest for the
+static int is_lossy(const LossyHit *h) { return h->score >= LOSSY_THRESHOLD && votes_sigma(h->log10p) >= LOSSY_MIN_SIGMA; }
+// Lossy hits first, by ratio: related codecs light up on each other's files, and the ratio is highest for the
 // true window, while scores of different searches are not on one scale. The rest by score.
 static int rank(const void *a, const void *b) {
   const LossyHit *x = a, *y = b;
-  int p = x->score >= LOSSY_THRESHOLD, q = y->score >= LOSSY_THRESHOLD;
+  int p = is_lossy(x), q = is_lossy(y);
   double d = p != q ? q - p : p ? y->ratio - x->ratio : y->score - x->score;
   return d < 0 ? -1 : d > 0;
 }
@@ -95,16 +96,17 @@ int lossy_analyze(const float *pcm, long n, int rate, int threads, LossyReport *
     for (int i = 1; i < m; i++) pthread_join(th[i], 0);
     double top = 0;
     for (int i = 0; i < out->nhits; i++)
-      if (out->hits[i].score > top) top = out->hits[i].score;
+      if (is_lossy(&out->hits[i]) && out->hits[i].score > top) top = out->hits[i].score;
     if (top >= 2 * LOSSY_THRESHOLD) break; // clear already
   }
   qsort(out->hits, out->nhits, sizeof *out->hits, rank);
   LossyHit *b = out->hits;
-  out->lossy = b->score >= LOSSY_THRESHOLD;
+  out->lossy = is_lossy(b);
   for (int i = 0; i < out->nhits; i++)
     if (!out->lossy && out->hits[i].part_score >= LOSSY_PART_THRESHOLD) out->partial = 1;
   for (int i = 0; i < out->nhits; i++) // MP3 judges stretches, the others judge single blocks
     if (!out->lossy && !out->partial && out->hits[i].parts < (strcmp(out->hits[i].codec, "MP3") ? 5 : 3)) out->too_quiet = 1;
+  out->unclear = !out->lossy && !out->partial && !out->too_quiet && b->score >= LOSSY_THRESHOLD;
   free(w.loud);
   if (out->lossy && !strcmp(b->codec, "MP3") && b->rate == 44100) {
     Source s;

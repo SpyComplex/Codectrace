@@ -70,9 +70,10 @@ identifies the codec.
 
 | Result | Meaning |
 |---|---|
-| `LOSSY` | The same grid is in the full track. The score is 8 or more. |
+| `LOSSY` | The same grid is in the full track. The score is 8 or more, and the evidence against chance is 3 sigma or more. |
 | `PARTIAL` | A part of the track contains a clear MP3 grid, but the full track does not have one constant grid. |
 | `TOO QUIET` | The track does not contain sufficient sound. The tool cannot give a result. |
+| `UNCLEAR` | The score is 8 or more, but the parts of the track do not agree. This occurs if the sound has very few frequencies, for example a test tone. |
 | `no lossy trace found` | The tool did not find a grid. This is not proof that the audio is lossless. |
 
 A `PARTIAL` result usually tells you about the production of the music. For example, one sound in the mix came from an MP3.
@@ -147,7 +148,8 @@ parts more than 10 seconds apart agreed 0.99 to 1.02 times as frequently as rand
 ## Limits
 
 - The tool does not find lossy audio if its speed or pitch changed after the decoder.
-- The tool is for music. Test tones and other computer-generated signals can cause an incorrect `LOSSY` result.
+- The tool is for music. A computer-generated signal that repeats at an exact multiple of the block length, such as a 1 kHz
+  test tone, can cause an incorrect `LOSSY` result.
 - The score is low for some quiet music in AAC at 256 kbit/s or more.
 - The tool does not find xHE-AAC, AC-3, WMA or ATRAC.
 - The bitrate and mode (CBR or VBR) are estimates. They are available only for MP3 at 44.1 kHz.

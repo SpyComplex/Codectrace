@@ -8,6 +8,7 @@
 // ---- Normal check ----
 
 #define LOSSY_THRESHOLD 8.0       // from this score on, the track is lossy; clean music stays below 6
+#define LOSSY_MIN_SIGMA 3.0       // and the parts must agree this well; a few pure tones reach the score, but do not agree
 #define LOSSY_PART_THRESHOLD 12.0 // the same for one 0.4 s stretch on its own
 #define LOSSY_MAX_HITS 24
 
@@ -37,6 +38,7 @@ typedef struct {
   int lossy;     // one grid throughout the track
   int partial;   // not lossy, but at least one stretch contains a clear MP3 grid
   int too_quiet; // nothing found, but there was too little sound to judge
+  int unclear;   // the score is high enough, but the parts do not agree: a signal with very few frequencies
   int nhits;
   LossyHit hits[LOSSY_MAX_HITS]; // best first
   int has_mp3;                   // the best hit is an MP3 at 44.1 kHz, `mp3` is filled

@@ -164,8 +164,8 @@ static const char *run_scan(FILE *out, const Audio *a, int threads, int json) {
 
 static void print_json(FILE *out, const LossyReport *r) {
   static const char *MODE[] = {"unknown", "CBR", "VBR"};
-  fprintf(out, "{\"lossy\":%s,\"partial\":%s,\"too_quiet\":%s,\"codec\":", r->lossy ? "true" : "false",
-          r->partial ? "true" : "false", r->too_quiet ? "true" : "false");
+  fprintf(out, "{\"lossy\":%s,\"partial\":%s,\"too_quiet\":%s,\"unclear\":%s,\"codec\":", r->lossy ? "true" : "false",
+          r->partial ? "true" : "false", r->too_quiet ? "true" : "false", r->unclear ? "true" : "false");
   if (r->lossy) fprintf(out, "\"%s\",\"strength\":\"%s\"", r->hits[0].codec, lossy_strength(r->hits[0].score));
   else fprintf(out, "null,\"strength\":null");
   fprintf(out, ",\"score\":%.1f,\"hits\":[", r->hits[0].score);
@@ -193,7 +193,11 @@ static void print_json(FILE *out, const LossyReport *r) {
 static void print_text(FILE *out, const LossyReport *r) {
   if (r->partial) fprintf(out, "%s\n", "PARTIAL: a part of the track contains MP3 audio");
   if (r->partial) return;
-  if (!r->lossy) fprintf(out, "%s\n", r->too_quiet ? "TOO QUIET: cannot tell" : "no lossy trace found");
+  if (!r->lossy)
+    fprintf(out, "%s\n",
+            r->too_quiet ? "TOO QUIET: cannot tell"
+            : r->unclear ? "UNCLEAR: the sound has too few frequencies"
+                         : "no lossy trace found");
   if (!r->lossy) return;
   fprintf(out, "LOSSY: %s, %s evidence (score %.0f)", r->hits[0].codec, lossy_strength(r->hits[0].score), r->hits[0].score);
   if (r->has_mp3 && r->mp3.bitrate_known) {
