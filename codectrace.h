@@ -35,10 +35,9 @@ typedef struct {
 } Mp3Detail;
 
 typedef struct {
-  int lossy;     // one grid throughout the track
-  int partial;   // not lossy, but at least one stretch contains a clear MP3 grid
-  int too_quiet; // nothing found, but there was too little sound to judge
-  int unclear;   // the score is high enough, but the parts do not agree: a signal with very few frequencies
+  int lossy;   // one grid throughout the track
+  int partial; // not lossy, but at least one stretch contains a clear MP3 grid
+  int unclear; // too little to judge: near silence, or a signal with very few frequencies
   int nhits;
   LossyHit hits[LOSSY_MAX_HITS]; // best first
   int has_mp3;                   // the best hit is an MP3 at 44.1 kHz, `mp3` is filled

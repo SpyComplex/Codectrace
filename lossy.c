@@ -105,8 +105,9 @@ int lossy_analyze(const float *pcm, long n, int rate, int threads, LossyReport *
   for (int i = 0; i < out->nhits; i++)
     if (!out->lossy && out->hits[i].part_score >= LOSSY_PART_THRESHOLD) out->partial = 1;
   for (int i = 0; i < out->nhits; i++) // MP3 judges stretches, the others judge single blocks
-    if (!out->lossy && !out->partial && out->hits[i].parts < (strcmp(out->hits[i].codec, "MP3") ? 5 : 3)) out->too_quiet = 1;
-  out->unclear = !out->lossy && !out->partial && !out->too_quiet && b->score >= LOSSY_THRESHOLD;
+    if (!out->lossy && !out->partial && out->hits[i].parts < (strcmp(out->hits[i].codec, "MP3") ? 5 : 3)) out->unclear = 1;
+  // A high score without agreement: a few chance hits in an almost empty spectrum.
+  if (!out->lossy && !out->partial && b->score >= LOSSY_THRESHOLD) out->unclear = 1;
   free(w.loud);
   if (out->lossy && !strcmp(b->codec, "MP3") && b->rate == 44100) {
     Source s;

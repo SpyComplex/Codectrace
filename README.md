@@ -72,8 +72,7 @@ identifies the codec.
 |---|---|
 | `LOSSY` | The same grid is in the full track. The score is 8 or more, and the evidence against chance is 3 sigma or more. |
 | `PARTIAL` | A part of the track contains a clear MP3 grid, but the full track does not have one constant grid. |
-| `TOO QUIET` | The track does not contain sufficient sound. The tool cannot give a result. |
-| `UNCLEAR` | The score is 8 or more, but the parts of the track do not agree. This occurs if the sound has very few frequencies, for example a test tone. |
+| `UNCLEAR` | There is too little sound to give a result. The track is almost silent, or it has very few frequencies, for example a test tone. |
 | `no lossy trace found` | The tool did not find a grid. This is not proof that the audio is lossless. |
 
 A `PARTIAL` result usually tells you about the production of the music. For example, one sound in the mix came from an MP3.
