@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "codectrace.h"
+
 double bessel(double x) {
   double s = 1, t = 1;
   for (int k = 1; k < 60; k++) {
@@ -14,6 +15,7 @@ double bessel(double x) {
   }
   return s;
 }
+
 void source_open(Source *s, const float *pcm, long n, int from, int to, double shift) {
   memset(s, 0, sizeof *s);
   s->pcm = pcm;
@@ -41,10 +43,12 @@ void source_open(Source *s, const float *pcm, long n, int from, int to, double s
     for (int i = 0; i < 2 * H; i++) s->filter[ph * 2 * H + i] = v[i] / sum * 32768;
   }
 }
+
 void source_close(Source *s) {
   free(s->filter);
   s->filter = 0;
 }
+
 void source_read(const Source *s, long at, long count, float *lr) {
   int H = s->reach;
   for (long k = 0; k < count; k++, at++) {

@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The statistics. Music has no preferred block alignment: shift a clean recording by a few samples and everything about it
-// is the same. So without a grid, each stretch's favourite alignment is a uniform draw from N, and the chance that `agree`
+// The statistics. Clean music has no preferred block alignment. Thus each stretch selects one of the N alignments at random,
+// and the chance that `agree`
 // of n stretches land within +-1 of one given alignment is a binomial tail with p = 3/N. Multiplying by the number of
-// alignments, drifts, ranges and codecs tried gives an upper limit for finding such agreement anywhere by luck.
+// alignments, drifts, ranges and codecs tried gives an upper limit for such an agreement by chance.
 // It assumes that the stretches are independent. It is NOT the probability that the file is lossless.
 #include <math.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include "codectrace.h"
+
 // Stretches must not all start at the same place within a block: a stretch slightly prefers the ends of its own search
 // range, and if the step is a multiple of the block length those preferences add up to a false grid.
 long spread_start(long i) { return (long)(fmod(i * .6180339887, 1) * 1024); }
@@ -25,6 +26,7 @@ int votes_agree(const int *off, int n, int N) {
   }
   return best;
 }
+
 double votes_log10p(int agree, int n, int N, double tries) {
   double p = 3. / N, s = 0;
   if (agree < 2) return 0;
@@ -38,6 +40,7 @@ double votes_log10p(int agree, int n, int N, double tries) {
   double r = (top + log(s) + log(tries)) / M_LN10;
   return r < 0 ? r : 0;
 }
+
 double votes_sigma(double log10p) { // the same chance as a distance on the normal curve (one-sided)
   double lo = 0, hi = 40, t = log10p * M_LN10;
   if (log10p > -.302) return 0;
@@ -48,6 +51,7 @@ double votes_sigma(double log10p) { // the same chance as a distance on the norm
   }
   return lo;
 }
+
 static const struct {
   int shape, rate;
   double step;
@@ -63,6 +67,7 @@ typedef struct {
   Vote *v[NSCAN];
   pthread_mutex_t mu;
 } Work;
+
 static void *run(void *a) {
   Work *w = a;
   for (;;) {
@@ -84,6 +89,7 @@ static void *run(void *a) {
     w->align[s] = N;
   }
 }
+
 // Best straight line (alignment against time) through votes a..b: a constant offset, or a drift of up to 50 ppm.
 static Section line(const Vote *v, int a, int b, int N, int rate, double extra) {
   Section best = {0};
@@ -91,7 +97,7 @@ static Section line(const Vote *v, int a, int b, int N, int rate, double extra) 
   int nv = 0, S = ceil(max * T);
   int *h = calloc(N + 2, sizeof *h);
   for (int i = a; i < b; i++) nv += v[i].offset >= 0;
-  for (int j = 0; j <= 2 * S; j++) { // no drift first, so that a tie goes to the simplest answer
+  for (int j = 0; j <= 2 * S; j++) { // no drift first, so that it wins if two lines are equally good
     int s = j & 1 ? -(j + 1) / 2 : j / 2;
     double d = S ? s * max / S : 0;
     memset(h, 0, (N + 2) * sizeof *h);
@@ -113,6 +119,7 @@ static Section line(const Vote *v, int a, int b, int N, int rate, double extra) 
   best.log10p = votes_log10p(best.agree, nv, N, (double)N * (2 * S + 1) * extra);
   return best;
 }
+
 int lossy_scan(const float *pcm, long n, int rate, int threads, Section *out, int max) {
   if (rate < 44100 || n < rate * 10L) return -1;
   Work w = {pcm, n, rate};
@@ -150,7 +157,7 @@ int lossy_scan(const float *pcm, long n, int rate, int threads, Section *out, in
       b.codec = SCANS[s].shape == MP3 ? "MP3" : mdct_codec(SCANS[s].shape);
       b.rate = w.rates[s];
       double lo = 1e9, hi = 0;
-      for (int i = 0; i < m; i++) { // votes on the line: they set the section's limits, and are used up
+      for (int i = 0; i < m; i++) { // votes on the line: they set the limits of the section, and are not used again
         if (v[i].offset < 0 || v[i].at < b.from || v[i].at > b.to) continue;
         double e = fmod(v[i].offset - b.offset - b.drift * (v[i].at - b.from) + 1000.5 * N, N) - .5 * N;
         if (fabs(e) < 2) {
@@ -173,7 +180,8 @@ int lossy_scan(const float *pcm, long n, int rate, int threads, Section *out, in
       out[j - 1] = t;
     }
   int kept = 0;
-  for (int i = 0; i < found; i++) { // related codecs light up on each other's files: keep the best of what overlaps
+  for (int i = 0; i < found;
+       i++) { // related codecs also find each other's grids: keep the best of the sections that overlap
     int echo = 0;
     for (int j = 0; j < kept; j++) {
       double lo = fmax(out[i].from, out[j].from), hi = fmin(out[i].to, out[j].to);

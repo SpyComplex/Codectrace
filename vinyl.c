@@ -1,21 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Vinyl: a turntable adds infrasonic rumble (warps, eccentricity, bearing) that repeats once per turn, so its spectrum is a
-// comb at exactly 33 1/3, 45 or 78 rpm. Nothing in a digital or tape chain turns at those speeds. Music can: a bar at 133
-// 1/3 bpm lasts one turn. So the same comb is looked for in the music's own loudness, and then nothing is concluded.
+// Finds a turntable. It adds rumble below 20 Hz that repeats with each turn of the record. Thus the spectrum of the rumble
+// is a comb at 33 1/3, 45 or 78 rpm. No digital device or tape machine turns at these speeds. But music can repeat at this
+// rate: one bar at 133 1/3 bpm is as long as one turn. Thus the same comb in the loudness of the music makes the result
+// unclear.
 #include <fftw3.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include "codectrace.h"
+
 extern pthread_mutex_t plan_lock;
 static int cf(const void *a, const void *b) {
   float d = *(float *)a - *(float *)b;
   return d < 0 ? -1 : d > 0;
 }
+
 enum { Z = 1 << 19 };
-// Average log power, whitened by the median within +-0.25 Hz, over stretches of 100 s (55 turns): short enough for a deck
-// whose speed wanders a little.
+// Average log power, whitened by the median within +-0.25 Hz, over stretches of 100 s (55 turns): short enough for a
+// turntable with a small change of speed.
 static void spectrum(const float *x, int n, double fs, int top, float *l) {
   int len = 100 * fs, parts;
   if (len > n) len = n;
@@ -54,7 +57,8 @@ static void spectrum(const float *x, int n, double fs, int top, float *l) {
   fftwf_free(o);
   free(w);
 }
-// Mean over the harmonics up to 13 Hz, each capped so that a few strong ones (a beat) cannot stand in for the whole comb.
+
+// Mean over the harmonics up to 13 Hz, each with an upper limit, so that a few strong ones (a beat) do not look like a comb.
 static double comb(const float *l, double f, double fs) {
   int H = 13 / f;
   double s = 0;
@@ -65,6 +69,7 @@ static double comb(const float *l, double f, double fs) {
   }
   return s / H;
 }
+
 static double judge(const float *l, double fs, double hz,
                     double *at) { // (comb at this speed - typical) / spread over other speeds
   float oth[8000];
@@ -84,6 +89,7 @@ static double judge(const float *l, double fs, double hz,
   qsort(oth, n, 4, cf);
   return (best - oth[n / 2]) / (oth[(int)(n * .84)] - oth[n / 2] + 1e-9);
 }
+
 int vinyl_analyze(const float *pcm, long n, int rate, VinylReport *out) { // any sample rate
   memset(out, 0, sizeof *out);
   int D = lrint(rate / 689.);
