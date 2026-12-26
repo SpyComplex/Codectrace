@@ -31,11 +31,12 @@ enum {
   LINES = 576,                 // spectral lines, samples and alignments per granule (block)
   GRANULES = 30,               // granules in one stretch, 0.4 s
   SLOTS = (GRANULES + 3) * 18, // filterbank steps in one stretch
-  LEVELS = 7,                  // near-zero limits 1, 2 .. 64 LSB: added noise lifts the zeros
+  LEVELS = 7,                  // near-zero limits 1, 2 .. 64 LSB: with added noise, the zeros are larger
   GROUPS = 10,                 // a stretch is split into this many groups in time
   STRETCHES = 10,              // stretches in the normal check
   STRETCH_SAMPLES = SLOTS * 32 + 544
 };
+
 enum { LONG, START, SHORT, STOP, UNKNOWN };
 
 static float window[512], bank[32][64], fold[36][32], dct[18][18], alias_s[8], alias_a[8];
@@ -113,7 +114,7 @@ static void band_input(float (*slots)[32], int k, float *z) { // 36 steps of one
 
 typedef float Eight __attribute__((vector_size(32), aligned(4), may_alias)); // eight bands
 
-// The usual block type, written for speed: eight bands at once, and 36 steps folded into 18 before the transform.
+// The usual block type, written for speed: eight bands at the same time, and 36 steps folded into 18 before the transform.
 static void long_block(float (*slots)[32], float *restrict o) {
   float v[18][32];
   for (int k = 0; k < 32; k += 8) {
@@ -124,7 +125,7 @@ static void long_block(float (*slots)[32], float *restrict o) {
       in[9 + i] = AT(i) - AT(17 - i);
     }
 #undef AT
-    for (int i = 0; i < 18; i += 6) { // six lines at once keep both multipliers of the processor busy
+    for (int i = 0; i < 18; i += 6) { // six lines at the same time use both multipliers of the processor
       Eight s[6] = {0};
       for (int t = 0; t < 18; t++)
         for (int j = 0; j < 6; j++) s[j] += in[t] * dct[i + j][t];
@@ -166,7 +167,7 @@ typedef double Counts[LEVELS][LINES]; // per near-zero limit and alignment
 static void count(const float *o, int off, Counts zeros, Counts candidates, Counts group) {
   float two[LINES], four[LINES], eight[LINES], near[LINES];
   int n[LEVELS] = {0}, m[LEVELS] = {0};
-  // The energy of the 17 lines around i, by doubling. No running sum: it keeps residue from loud bass.
+  // The energy of the 17 lines around i, by doubling. A running sum is not accurate enough after loud bass.
   for (int i = 12; i < 567; i++) two[i] = o[i] * o[i] + o[i + 1] * o[i + 1];
   for (int i = 12; i < 565; i++) four[i] = two[i] + two[i + 2];
   for (int i = 12; i < 561; i++) eight[i] = four[i] + four[i + 4];
@@ -205,16 +206,23 @@ static void stretch(const Source *src, long start, Counts zeros, Counts candidat
   }
 }
 
+static void middle(const double *r, double *median, double *spread) {
+  double q[LINES];
+  memcpy(q, r, sizeof q);
+  qsort(q, LINES, sizeof *q, compare);
+  *median = q[288];
+  *spread = (q[484] - q[91]) / 2 + 1e-9;
+}
+
 // (peak - median) / spread over the alignments
 static double strongest(const double *r, int *at) {
-  double q[LINES];
+  double median, spread;
   int b = 0;
   for (int i = 0; i < LINES; i++)
     if (r[i] > r[b]) b = i;
-  memcpy(q, r, sizeof q);
-  qsort(q, LINES, sizeof *q, compare);
+  middle(r, &median, &spread);
   *at = b;
-  return (r[b] - q[288]) / ((q[484] - q[91]) / 2 + 1e-9);
+  return (r[b] - median) / spread;
 }
 
 static double fewest(const double *r) {
@@ -224,8 +232,8 @@ static double fewest(const double *r) {
   return lo;
 }
 
-// The favourite alignment of one stretch. A click imitates a grid for about 3 granules, MP3 material keeps it up, so every
-// alignment loses its best 9 of 30 granules.
+// The favourite alignment of one stretch. A click looks like a grid for about 3 granules, but MP3 audio shows its grid all
+// the time. Thus each alignment loses its best 9 of 30 granules.
 static double vote(Counts candidates, Counts grouped[GROUPS], int *offset) {
   double best = 0;
   for (int k = 0; k < LEVELS; k++) {
@@ -265,11 +273,11 @@ LossyHit mp3_search(const Source *src) {
   static const int ORDER[STRETCHES] = {2, 5, 8, 0, 1, 3, 4, 6, 7, 9};
   static _Thread_local Counts zeros, candidates, z, c, excess[STRETCHES], grouped[GROUPS];
   LossyHit hit = {"MP3", 0, 0, 1, 0, 1};
-  int offsets[STRETCHES], votes = 0;
+  int offsets[STRETCHES], votes = 0, s;
   pthread_once(&once, setup);
   memset(zeros, 0, sizeof zeros);
   memset(candidates, 0, sizeof candidates);
-  for (int s = 0; s < STRETCHES; s++) {
+  for (s = 0; s < STRETCHES; s++) {
     stretch(src, source_place(src, (ORDER[s] + .5) / STRETCHES, SLOTS * 32 + 2048) + spread_start(s), z, c, grouped);
     for (int k = 0; k < LEVELS; k++) {
       double a = 0, b = 0;
@@ -304,6 +312,18 @@ LossyHit mp3_search(const Source *src) {
       hit.threshold = 1 << k;
     }
     if (hit.score > 40 && s >= 5) break; // clear already; six stretches give enough votes
+  }
+  int seen = s < STRETCHES ? s + 1 : STRETCHES;
+  for (int k = 0; k < LEVELS; k++) {
+    double r[LINES], median, spread;
+    if (fewest(candidates[k]) < 3000) continue;
+    trimmed_sum(excess[0][k], seen, LEVELS * LINES, LINES, (seen + 2) / 4, r);
+    for (int i = 0; i < LINES; i++) r[i] /= candidates[k][i] + 1;
+    middle(r, &median, &spread);
+    int at = second_best(r, LINES, hit.offset);
+    if ((r[at] - median) / spread <= hit.second) continue;
+    hit.second = (r[at] - median) / spread;
+    hit.second_offset = at;
   }
   hit.parts = votes;
   hit.log10p = votes_log10p(votes_agree(offsets, votes, LINES), votes, LINES, LINES);
@@ -346,51 +366,54 @@ static double fit_step(const float *x, int stride, int width, double unit, doubl
   }
 }
 
-// Which of the four block types puts each granule on the quantiser's steps, and is their order legal?
-static void block_types(float (*slots[4])[32], int granules, Mp3Detail *d) {
+// Finds the block type that puts this granule on the quantiser's steps, and checks that the order of the types is legal.
+typedef struct {
+  int count[5], previous;
+} Types;
+
+static void block_type(float (*slots[4])[32], int g, Types *y, Mp3Detail *d) {
   static const int NEXT[4][4] = {{1, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 1, 1}, {1, 1, 0, 0}};
-  int count[5] = {0}, previous = -1;
-  if (granules > 3441) granules = 3441; // 45 s are enough
-  for (int g = 0; g < granules; g++) {
-    double best = 0, mean;
-    int type = UNKNOWN, any = 0;
-    for (int t = 0; t < 4; t++) {
-      int fits[2] = {0}, tests[2] = {0}; // left/right, mid/side
-      for (int ch = 0; ch < 4; ch++) {
-        float o[LINES];
-        any_block(slots[ch] + g * 18, t, o);
-        int from = t == SHORT ? 8 : 12, to = t == SHORT ? 12 : 20, windows = t == SHORT ? 3 : 1;
-        for (int w = 0; w < windows; w++)
-          for (int b = from; b < to; b++) {
-            double s = t == SHORT
-                           ? fit_step(o + SHORT_BAND[b] * 3 + w, 3, SHORT_BAND[b + 1] - SHORT_BAND[b], SHORT_STEP, &mean)
-                           : fit_step(o + BAND[b], 1, BAND[b + 1] - BAND[b], LONG_STEP, &mean);
-            if (s < 0) continue;
-            tests[ch / 2]++;
-            fits[ch / 2] += s > 0;
-          }
-      }
-      for (int pair = 0; pair < 2; pair++) {
-        if (tests[pair] < 6) continue;
-        any = 1;
-        double share = fits[pair] / (double)tests[pair];
-        if (share > best) {
-          best = share;
-          if (share >= .6) type = t;
+  double best = 0, mean;
+  int type = UNKNOWN, any = 0;
+  for (int t = 0; t < 4; t++) {
+    int fits[2] = {0}, tests[2] = {0}; // left/right, mid/side
+    for (int ch = 0; ch < 4; ch++) {
+      float o[LINES];
+      any_block(slots[ch] + g * 18, t, o);
+      int from = t == SHORT ? 8 : 12, to = t == SHORT ? 12 : 20, windows = t == SHORT ? 3 : 1;
+      for (int w = 0; w < windows; w++)
+        for (int b = from; b < to; b++) {
+          double s = t == SHORT
+                         ? fit_step(o + SHORT_BAND[b] * 3 + w, 3, SHORT_BAND[b + 1] - SHORT_BAND[b], SHORT_STEP, &mean)
+                         : fit_step(o + BAND[b], 1, BAND[b + 1] - BAND[b], LONG_STEP, &mean);
+          if (s < 0) continue;
+          tests[ch / 2]++;
+          fits[ch / 2] += s > 0;
         }
+    }
+    for (int pair = 0; pair < 2; pair++) {
+      if (tests[pair] < 6) continue;
+      any = 1;
+      double share = fits[pair] / (double)tests[pair];
+      if (share > best) {
+        best = share;
+        if (share >= .6) type = t;
       }
     }
-    if (!any) {
-      previous = -1;
-      continue;
-    }
-    count[type]++;
-    if (type != UNKNOWN && previous >= 0 && previous != UNKNOWN && (type || previous)) {
-      if (NEXT[previous][type]) d->order_legal++;
-      else d->order_illegal++;
-    }
-    previous = type;
   }
+  if (!any) {
+    y->previous = -1;
+    return;
+  }
+  y->count[type]++;
+  if (type != UNKNOWN && y->previous >= 0 && y->previous != UNKNOWN && (type || y->previous)) {
+    if (NEXT[y->previous][type]) d->order_legal++;
+    else d->order_illegal++;
+  }
+  y->previous = type;
+}
+
+static void block_shares(const int *count, Mp3Detail *d) {
   double percent = (count[0] + count[1] + count[2] + count[3] + count[4] + 1e-9) / 100;
   d->long_pct = count[LONG] / percent;
   d->start_pct = count[START] / percent;
@@ -472,7 +495,9 @@ static void guess_mode(Mp3Detail *d, double kbps, double spread) {
   d->bitrate_known = 1;
 }
 
+// Works through the track in pieces, because the values of all granules need five times more memory than the audio.
 void mp3_detail(const Source *src, int offset, Mp3Detail *d) {
+  enum { PIECE = 64, PIECE_SAMPLES = (PIECE + 2) * LINES + 512, TYPE_GRANULES = 3441 }; // block types: 45 s are enough
   long n = src->frames - offset, tops[LINES + 1] = {0}, top_count = 0, active = 0, good = 0, mid_side = 0, bands = 0,
        holes = 0;
   int granules = (n - 512) / LINES - 3;
@@ -480,21 +505,25 @@ void mp3_detail(const Source *src, int offset, Mp3Detail *d) {
   memset(d, 0, sizeof *d);
   if (granules < 1) return;
   pthread_once(&once, setup);
-  float *pcm = malloc(n * 2 * sizeof *pcm), *x = calloc(n + 20000, sizeof *x), (*slots[4])[32],
-        (*lines)[4][LINES] = malloc(granules * sizeof *lines);
+  float *pcm = malloc(PIECE_SAMPLES * 2 * sizeof *pcm), *x = malloc(PIECE_SAMPLES * sizeof *x), (*slots[4])[32];
   double *bits = calloc(granules, sizeof *bits);
-  source_read(src, offset, n, pcm);
-  for (int ch = 0; ch < 4; ch++) {
-    slots[ch] = malloc((granules + 2) * 18 * sizeof **slots);
-    pick_channel(pcm, n, ch, x);
-    for (long s = 0; s < (granules + 2L) * 18; s++) filterbank(x + s * 32, slots[ch][s]);
-    for (int g = 0; g < granules; g++) long_block(slots[ch] + g * 18, lines[g][ch]);
-  }
-  block_types(slots, granules, d);
+  Types types = {.previous = -1};
+  for (int ch = 0; ch < 4; ch++) slots[ch] = malloc((PIECE + 2) * 18 * sizeof **slots);
   for (int g = 0; g < granules; g++) {
+    int at = g % PIECE; // in this piece
+    if (at == 0) {
+      source_read(src, offset + (long)g * LINES, PIECE_SAMPLES, pcm); // silence after the end
+      for (int ch = 0; ch < 4; ch++) {
+        pick_channel(pcm, PIECE_SAMPLES, ch, x);
+        for (int s = 0; s < (PIECE + 2) * 18; s++) filterbank(x + s * 32, slots[ch][s]);
+      }
+    }
+    if (g < TYPE_GRANULES) block_type(slots, at, &types, d);
+    float lines[4][LINES];
+    for (int ch = 0; ch < 4; ch++) long_block(slots[ch] + at * 18, lines[ch]);
     double need[2] = {0};
     int fits[2] = {0}, tests[2] = {0};
-    for (int ch = 0; ch < 4; ch++) need[ch / 2] += channel_bits(lines[g][ch], &fits[ch / 2], &tests[ch / 2]);
+    for (int ch = 0; ch < 4; ch++) need[ch / 2] += channel_bits(lines[ch], &fits[ch / 2], &tests[ch / 2]);
     if (tests[0] + tests[1] == 0) continue;
     double share[2] = {tests[0] ? fits[0] / (double)tests[0] : 0, tests[1] ? fits[1] / (double)tests[1] : 0};
     int pair = share[1] > share[0]; // was the granule stored as left/right or as mid/side?
@@ -506,7 +535,7 @@ void mp3_detail(const Source *src, int offset, Mp3Detail *d) {
       total += need[pair];
     }
     for (int ch = pair * 2; ch < pair * 2 + 2; ch++) {
-      const float *o = lines[g][ch];
+      const float *o = lines[ch];
       int top = highest_line(o);
       double energy = 0;
       for (int i = 0; i < LINES; i++) energy += o[i] * o[i];
@@ -521,6 +550,7 @@ void mp3_detail(const Source *src, int offset, Mp3Detail *d) {
       }
     }
   }
+  block_shares(types.count, d);
   double on_grid = good / (double)(active ? active : 1), seen = 0;
   d->on_grid_pct = 100 * on_grid;
   d->mid_side_pct = good ? 100. * mid_side / good : 0;
@@ -537,7 +567,6 @@ void mp3_detail(const Source *src, int offset, Mp3Detail *d) {
   if (on_grid >= .4 && spread >= 0) guess_mode(d, total / good * 2 * 44.1 / 1152 + 36 * 8 * 44.1 / 1152, spread);
   free(pcm);
   free(x);
-  free(lines);
   free(bits);
   for (int ch = 0; ch < 4; ch++) free(slots[ch]);
 }

@@ -32,7 +32,8 @@ from a different program, use the file name `-` and send a WAV stream to the sta
 | (none) | Does the normal check. |
 | `--scan` | Examines the full track and shows the sections that contain lossy audio. |
 | `--vinyl` | Looks for a turntable. |
-| `--json` | Writes the result as JSON, with more data. |
+| `--verbose` | Also shows the data behind the result. |
+| `--json` | Writes the result as JSON, with all data. |
 | `-t THREADS` | Sets the number of threads. The default is the number of processor threads. |
 
 For the normal check and `--scan`, the sample rate must be 44.1 kHz or more. The normal check also finds lossy audio that was
@@ -93,6 +94,22 @@ make it more probable that the audio is lossless.
 The normal check examines only some parts of the track. It ignores silent parts. Use `--scan` to find lossy audio in all
 parts. The scan is better for lossy audio in a part of the track. The normal check is better for a weak grid in the full
 track.
+
+## More data
+
+`--verbose` shows these values below the result:
+
+| Value | Meaning |
+|---|---|
+| score, sigma, ratio | The evidence for each codec. The ratio compares the number of zeros at the grid with other positions. |
+| position | The position of the grid in samples. |
+| second | The score of the best other position, and that position. |
+| frequencies, mid/side, holes, blocks | What the MP3 encoder did (only for MP3 at 44.1 kHz). |
+| input | The sample rate and the length of the file. |
+
+If the second score is 8 or more, the audio was in the same format two times or more. A low second score does not show the
+opposite. If the two grids are at the same position, or less than 17 samples apart, the tool finds only one grid. This is
+frequent, because many decoders remove the delay that the encoder added.
 
 ## Evidence against chance
 

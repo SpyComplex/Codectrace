@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Codecs that quantise a plain MDCT. Redo the transform at every block alignment: at the encoder's own
-// alignment and window shape, coefficients it rounded to zero reappear as near-zeros beside active ones.
+// Finds codecs that quantise a plain MDCT. It does the transform again at each block alignment. At the alignment and with
+// the window of the encoder, the lines that the encoder rounded to zero are again almost zero, beside active lines.
 #include <fftw3.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include "codectrace.h"
+
 enum { SINE, KBD4, VORBIS };
 // top: highest line used, as a share of the hop. step: Vorbis moves its grid by multiples of 128 at each
 // block-size change, so only the alignment modulo 128 is constant over a track. Opus always runs at 48 kHz.
@@ -18,6 +19,7 @@ typedef struct {
   int step;
   float top;
 } Shape;
+
 static const Shape SHAPES[] = {{"AAC", 1024, 1024, SINE, 0, 1024, .93},     {"AAC", 1024, 1024, KBD4, 0, 1024, .93},
                                {"Vorbis", 1024, 1024, VORBIS, 0, 128, .93}, {"Opus", 960, 120, VORBIS, .85f, 960, .8125},
                                {"HE-AAC", 1024, 1024, SINE, 0, 1024, .45},  {"HE-AAC", 1024, 1024, KBD4, 0, 1024, .45}};
@@ -43,7 +45,17 @@ static void make_window(const Shape *s, float *w) {
     w[i] = w[2 * N - 1 - i] = v;
   }
 }
+
 pthread_mutex_t plan_lock = PTHREAD_MUTEX_INITIALIZER; // FFTW planning is not thread-safe
+
+int second_best(const double *r, int n, int at) {
+  int b = -1;
+  for (int i = 0; i < n; i++) {
+    int d = abs(i - at);
+    if (d > 16 && n - d > 16 && (b < 0 || r[i] > r[b])) b = i;
+  }
+  return b;
+}
 
 void trimmed_sum(const double *e, int parts, int stride, int count, int drop, double *out) {
   for (int c = 0; c < count; c++) {
@@ -62,7 +74,8 @@ void trimmed_sum(const double *e, int parts, int stride, int count, int drop, do
     out[c] = s;
   }
 }
-enum { Q = 7 }; // near-zero thresholds 1, 2 .. 64 LSB: added noise lifts the zeros
+
+enum { Q = 7 }; // near-zero thresholds 1, 2 .. 64 LSB: with added noise, the zeros are larger
 typedef struct {
   const Shape *s;
   const Source *src;
@@ -73,6 +86,7 @@ typedef struct {
   double *share, *q;
   double weight[Q];
 } Ctx;
+
 static void ctx_open(Ctx *c, const Source *src, int shape) {
   const Shape *s = &SHAPES[shape];
   int N = s->hop;
@@ -102,6 +116,7 @@ static void ctx_open(Ctx *c, const Source *src, int shape) {
   c->plan = fftwf_plan_dft_1d(N / 2, c->z, c->spectrum, FFTW_FORWARD, FFTW_ESTIMATE);
   pthread_mutex_unlock(&plan_lock);
 }
+
 static void ctx_close(Ctx *c) {
   pthread_mutex_lock(&plan_lock);
   fftwf_destroy_plan(c->plan);
@@ -120,6 +135,7 @@ static void ctx_close(Ctx *c) {
   free(c->share);
   free(c->q);
 }
+
 // The transform of one block (a DCT-IV) by a complex FFT of half the length, which FFTW does much faster than its own
 // DCT-IV. Only the first `lines` lines are written. The loops are kept simple, so that the compiler can vectorise them.
 static void transform(Ctx *c, const float *restrict u, float *restrict out, int lines) {
@@ -141,6 +157,7 @@ static void transform(Ctx *c, const float *restrict u, float *restrict out, int 
     out[2 * i + 1] = -y[j][0] * si[j] - y[j][1] * co[j];
   }
 }
+
 // All limits are powers of two, so the exponents of the floats are enough to compare.
 void count_near_zeros(const float *o, const float *beside, int from, int to, int *candidates, int *near_zeros) {
   signed char energy[1152], value[1152];
@@ -170,12 +187,13 @@ void count_near_zeros(const float *o, const float *beside, int from, int to, int
     near_zeros[k] = m;
   }
 }
+
 // Counts the candidates and the near-zeros among them, for each threshold. A candidate has active neighbours on both sides
-// (8 below, 8 above). With one side enough, the edge of a steep low-pass looks like rounding.
+// (8 below, 8 above). If one side were enough, the edge of a steep low-pass would look like rounding.
 static void count(const float *o, int top, int *near_zeros, int *candidates, int stride) {
   float pair[1024], four[1024], sum[1024], e[1024];
   int n[Q] = {0}, m[Q] = {0};
-  // The energy of 8 lines from i, by doubling. No running sum: it keeps residue from loud bass.
+  // The energy of 8 lines from i, by doubling. A running sum is not accurate enough after loud bass.
   for (int i = 12; i < top + 7; i++) pair[i] = o[i] * o[i] + o[i + 1] * o[i + 1];
   for (int i = 12; i < top + 5; i++) four[i] = pair[i] + pair[i + 2];
   for (int i = 12; i < top + 1; i++) sum[i] = four[i] + four[i + 4];
@@ -186,6 +204,7 @@ static void count(const float *o, int top, int *near_zeros, int *candidates, int
     near_zeros[k * stride] += m[k];
   }
 }
+
 // One block at every alignment. share[k][c]: near-zero share of alignment c at threshold k (best grid jump, if the grid can
 // jump). weight[k]: candidates behind it; 0 if too few.
 static void frame(Ctx *c, long st) {
@@ -224,6 +243,7 @@ static void frame(Ctx *c, long st) {
     }
   }
 }
+
 // Partial sort: puts the value at q[k] that a full sort would put there, with no larger one before it
 // and no smaller one after it.
 static void select_place(double *q, int lo, int hi, int k) {
@@ -244,6 +264,7 @@ static void select_place(double *q, int lo, int hi, int k) {
     else return;
   }
 }
+
 static double strongest(const double *r, double *q, int step, int *at) { // (peak - median) / spread
   int b = 0;
   for (int c = 0; c < step; c++) {
@@ -257,6 +278,7 @@ static double strongest(const double *r, double *q, int step, int *at) { // (pea
   select_place(q, mid, step - 1, high);
   return (r[b] - q[mid]) / ((q[high] - q[low]) / 2 + 1e-9);
 }
+
 static double frame_vote(Ctx *c, int *off) {
   double best = 0;
   *off = -1;
@@ -271,6 +293,7 @@ static double frame_vote(Ctx *c, int *off) {
     }
   return best;
 }
+
 long mdct_part_length(int shape) { return 3 * SHAPES[shape].hop + 2; }
 const char *mdct_codec(int shape) { return SHAPES[shape].codec; }
 int mdct_votes(const Source *src, int shape, const long *starts, int n, Vote *out) {
@@ -285,16 +308,17 @@ int mdct_votes(const Source *src, int shape, const long *starts, int n, Vote *ou
   ctx_close(&c);
   return SHAPES[shape].step;
 }
+
 LossyHit mdct_search(const Source *src, int shape) {
   enum { FRAMES = 48 };
   Ctx c;
   ctx_open(&c, src, shape);
-  int N = c.s->hop, step = c.s->step, used[Q] = {0};
+  int N = c.s->hop, step = c.s->step, used[Q] = {0}, f;
   LossyHit hit = {c.s->codec, 0, 0, 1, 0, 0};
   double *acc = calloc(Q * step, 8), *ex = calloc((long)FRAMES * Q * step, 8), *r = malloc(8 * N), *q = malloc(8 * N);
-  for (int f = 0; f < FRAMES; f++) {
+  for (f = 0; f < FRAMES; f++) {
     frame(&c, source_place(src, (f * 29 % FRAMES + .5) / FRAMES, 3 * N + 1026) + 1 + spread_start(f));
-    for (int k = 0; k < Q; k++) { // weighted by evidence: sparse frames give wild shares
+    for (int k = 0; k < Q; k++) { // weighted by evidence: the share is not reliable in blocks with few candidates
       double all = c.weight[k], mean = 0;
       if (all <= 0) continue;
       used[k]++;
@@ -310,7 +334,7 @@ LossyHit mdct_search(const Source *src, int shape) {
     for (int k = 0; k < Q; k++) {
       if (used[k] < 5) continue;
       int b;
-      // FAAC shows its grid in few blocks, so drop no more than two.
+      // FAAC shows its grid in few blocks only, thus drop no more than two.
       trimmed_sum(ex + (long)k * step, f + 1, Q * step, step, f < 40 ? 1 : 2, r);
       double v = strongest(r, q, step, &b);
       if (v <= hit.score) continue;
@@ -321,8 +345,7 @@ LossyHit mdct_search(const Source *src, int shape) {
       hit.offset = b;
       hit.threshold = 1 << k;
     }
-    // Votes. A faint grid does not show in one block, so groups of 2, 4 and 8 blocks also vote as one. That makes four
-    // tries.
+    // Votes. A weak grid is not visible in one block, thus groups of 2, 4 and 8 blocks also vote. These are four tries.
     hit.log10p = 0;
     for (int g = 1; g <= 8; g *= 2) {
       int off[FRAMES], n = 0;
@@ -351,6 +374,18 @@ LossyHit mdct_search(const Source *src, int shape) {
       if (p < hit.log10p) hit.log10p = p;
     }
     if (hit.score > 40 && hit.log10p < -11) break;
+  }
+  int seen = f < FRAMES ? f + 1 : FRAMES;
+  for (int k = 0; k < Q; k++) {
+    int b;
+    if (used[k] < 5) continue;
+    trimmed_sum(ex + (long)k * step, seen, Q * step, step, seen < 41 ? 1 : 2, r);
+    int other = second_best(r, step, hit.offset);
+    double top = r[other], v = strongest(r, q, step, &b), above = r[b] - q[step / 2];
+    v *= (top - q[step / 2]) / (above + 1e-9); // the same median and spread
+    if (v <= hit.second) continue;
+    hit.second = v;
+    hit.second_offset = other;
   }
   ctx_close(&c);
   free(acc);

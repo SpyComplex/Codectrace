@@ -5,13 +5,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include "codectrace.h"
+
 typedef struct {
   int shape, rate;
   double shift;
 } Job;
-// Pass 1: what a 44.1 kHz release would have been encoded as. Pass 2: sources that were resampled, and Opus files cut at
-// 44.1 kHz: their first sample then falls between two samples of Opus's own 48 kHz clock.
-// HE-AAC's core runs at half the rate, so a cut can fall between two of its samples as well.
+
+// Pass 1: the usual codecs of a 44.1 kHz file. Pass 2: audio with a changed sample rate, and Opus files that were cut at
+// 44.1 kHz. Then the first sample is between two samples of the 48 kHz that Opus uses. The core of HE-AAC uses half the
+// sample rate, thus a cut can also be between two of its samples.
 static const Job PASS1[] = {{MP3, 44100},       {AAC_SINE, 44100},    {AAC_KBD, 44100},   {VORBIS_LONG, 44100},
                             {OPUS_CELT, 48000}, {HE_AAC_SINE, 22050}, {HE_AAC_KBD, 22050}};
 static const Job PASS2[] = {{MP3, 48000},
@@ -33,6 +35,7 @@ typedef struct {
   LossyReport *out;
   pthread_mutex_t mu;
 } Work;
+
 enum { SEARCHES = sizeof PASS1 / sizeof *PASS1 + sizeof PASS2 / sizeof *PASS2 };
 static void *run(void *a) {
   Work *w = a;
@@ -49,22 +52,24 @@ static void *run(void *a) {
     LossyHit h = j.shape == MP3 ? mp3_search(&s) : mdct_search(&s, j.shape);
     h.rate = j.rate;
     source_close(&s);
-    h.log10p += log10(SEARCHES); // each search is a further chance to be fooled
+    h.log10p += log10(SEARCHES); // each search is one more chance for an accidental result
     if (h.log10p > 0) h.log10p = 0;
     pthread_mutex_lock(&w->mu);
     w->out->hits[w->out->nhits++] = h;
     pthread_mutex_unlock(&w->mu);
   }
 }
-static int is_lossy(const LossyHit *h) { return h->score >= LOSSY_THRESHOLD && votes_sigma(h->log10p) >= LOSSY_MIN_SIGMA; }
-// Lossy hits first, by ratio: related codecs light up on each other's files, and the ratio is highest for the
-// true window, while scores of different searches are not on one scale. The rest by score.
+
+int lossy_hit(const LossyHit *h) { return h->score >= LOSSY_THRESHOLD && votes_sigma(h->log10p) >= LOSSY_MIN_SIGMA; }
+// Lossy hits come first, the highest ratio at the top. A file also gives hits for related codecs, but the correct window has
+// the highest ratio. Scores of different searches do not have the same scale. The other hits are in the order of the score.
 static int rank(const void *a, const void *b) {
   const LossyHit *x = a, *y = b;
-  int p = is_lossy(x), q = is_lossy(y);
+  int p = lossy_hit(x), q = lossy_hit(y);
   double d = p != q ? q - p : p ? y->ratio - x->ratio : y->score - x->score;
   return d < 0 ? -1 : d > 0;
 }
+
 const char *lossy_strength(double score) { return score < 16 ? "weak" : score < 40 ? "clear" : "very clear"; }
 // The half seconds that contain sound (more than -78 dB). Returns 0 if that is all of them, or none.
 static int *find_loud(const float *pcm, long n, int rate, int *count) {
@@ -79,7 +84,8 @@ static int *find_loud(const float *pcm, long n, int rate, int *count) {
   free(loud);
   return 0;
 }
-int lossy_analyze(const float *pcm, long n, int rate, int threads, LossyReport *out) {
+
+static int analyze(const float *pcm, long n, int rate, int threads, int all, LossyReport *out) {
   memset(out, 0, sizeof *out);
   if (rate < 44100 || n < rate * 10L) return -1;
   Work w = {pcm, n, rate, .out = out};
@@ -96,20 +102,20 @@ int lossy_analyze(const float *pcm, long n, int rate, int threads, LossyReport *
     for (int i = 1; i < m; i++) pthread_join(th[i], 0);
     double top = 0;
     for (int i = 0; i < out->nhits; i++)
-      if (is_lossy(&out->hits[i]) && out->hits[i].score > top) top = out->hits[i].score;
-    if (top >= 2 * LOSSY_THRESHOLD) break; // clear already
+      if (lossy_hit(&out->hits[i]) && out->hits[i].score > top) top = out->hits[i].score;
+    if (top >= 2 * LOSSY_THRESHOLD && !all) break; // clear already
   }
   qsort(out->hits, out->nhits, sizeof *out->hits, rank);
   LossyHit *b = out->hits;
-  out->lossy = is_lossy(b);
+  out->lossy = lossy_hit(b);
   for (int i = 0; i < out->nhits; i++)
     if (!out->lossy && out->hits[i].part_score >= LOSSY_PART_THRESHOLD) out->partial = 1;
   for (int i = 0; i < out->nhits; i++) // MP3 judges stretches, the others judge single blocks
     if (!out->lossy && !out->partial && out->hits[i].parts < (strcmp(out->hits[i].codec, "MP3") ? 5 : 3)) out->unclear = 1;
-  // A high score without agreement: a few chance hits in an almost empty spectrum.
+  // A high score without agreement: a few accidental zeros in an almost empty spectrum.
   if (!out->lossy && !out->partial && b->score >= LOSSY_THRESHOLD) out->unclear = 1;
   free(w.loud);
-  if (out->lossy && !strcmp(b->codec, "MP3") && b->rate == 44100) {
+  if (!all && out->lossy && !strcmp(b->codec, "MP3") && b->rate == 44100) {
     Source s;
     source_open(&s, pcm, n, rate, 44100, 0);
     out->has_mp3 = 1;
@@ -117,4 +123,12 @@ int lossy_analyze(const float *pcm, long n, int rate, int threads, LossyReport *
     source_close(&s);
   }
   return 0;
+}
+
+int lossy_analyze(const float *pcm, long n, int rate, int threads, LossyReport *out) {
+  return analyze(pcm, n, rate, threads, 0, out);
+}
+
+int lossy_analyze_all(const float *pcm, long n, int rate, int threads, LossyReport *out) {
+  return analyze(pcm, n, rate, threads, 1, out);
 }

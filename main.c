@@ -15,7 +15,7 @@
 #include "codectrace.h"
 
 static const char USAGE[] =
-    "usage: codectrace [--scan | --vinyl] [--json] [-t THREADS] FILE|FOLDER ...\n"
+    "usage: codectrace [--scan | --vinyl] [--json | --verbose] [-t THREADS] FILE|FOLDER ...\n"
     "       FILE can be any audio file that FFmpeg reads, or - for a WAV stream on standard input\n";
 
 typedef struct {
@@ -126,7 +126,7 @@ static const char *read_file(const char *name, int quiet, Audio *a) {
   return error ? error : status ? "FFmpeg could not decode the file" : 0;
 }
 
-static const char *run_vinyl(FILE *out, const Audio *a, int json) {
+static const char *run_vinyl(FILE *out, const Audio *a, int json, int verbose) {
   static const char *TEXT[] = {"no turntable found", "VINYL", "UNCLEAR: the music repeats at the speed of a record"};
   VinylReport r;
   if (vinyl_analyze(a->pcm, a->frames, a->rate, &r)) return "--vinyl needs at least 20 s of audio";
@@ -135,6 +135,9 @@ static const char *run_vinyl(FILE *out, const Audio *a, int json) {
             r.rpm, r.rumble_db);
   else if (r.vinyl == 1) fprintf(out, "%s, %.2f rpm\n", TEXT[1], r.rpm);
   else fprintf(out, "%s\n", TEXT[r.vinyl]);
+  if (verbose)
+    fprintf(out, "  score %.1f at %.2f rpm, score of the music at this speed %.1f, rumble %.0f dB\n", r.score, r.rpm,
+            r.music, r.rumble_db);
   return 0;
 }
 
@@ -173,9 +176,9 @@ static void print_json(FILE *out, const LossyReport *r) {
     const LossyHit *h = &r->hits[i];
     fprintf(out,
             "%s{\"codec\":\"%s\",\"rate\":%d,\"score\":%.1f,\"ratio\":%.2f,\"offset\":%d,\"threshold\":%d,"
-            "\"parts\":%d,\"part_score\":%.1f,\"chance_sigma\":%.1f}",
+            "\"parts\":%d,\"part_score\":%.1f,\"chance_sigma\":%.1f,\"second_score\":%.1f,\"second_offset\":%d}",
             i ? "," : "", h->codec, h->rate, h->score, h->ratio, h->offset, h->threshold, h->parts, h->part_score,
-            votes_sigma(h->log10p));
+            votes_sigma(h->log10p), h->second, h->second_offset);
   }
   fprintf(out, "]");
   if (r->has_mp3) {
@@ -188,6 +191,28 @@ static void print_json(FILE *out, const LossyReport *r) {
             m->holes_pct, m->cutoff_khz, m->mid_side_pct, m->unexplained_pct, m->order_illegal);
   }
   fprintf(out, "%s\n", "}");
+}
+
+// The lines start with spaces, so that the list of many files stays readable.
+static void print_details(FILE *out, const LossyReport *r) {
+  const LossyHit *b = &r->hits[0];
+  if (r->lossy && b->second >= LOSSY_THRESHOLD)
+    fprintf(out, "  second %s grid at position %d (score %.0f): the audio was in this format at least two times\n", b->codec,
+            b->second_offset, b->second);
+  if (r->has_mp3) {
+    const Mp3Detail *m = &r->mp3;
+    fprintf(out, "  frequencies up to %.1f kHz, %.0f%% mid/side, %.2f%% holes, %.0f%% of the blocks on quantiser steps\n",
+            m->cutoff_khz, m->mid_side_pct, m->holes_pct, m->on_grid_pct);
+    fprintf(out, "  blocks: %.1f%% long, %.1f%% start, %.1f%% short, %.1f%% stop, %.1f%% unknown\n", m->long_pct,
+            m->start_pct, m->short_pct, m->stop_pct, m->unexplained_pct);
+  }
+  fprintf(out, "  %-7s %6s %6s %6s %6s %9s %7s %9s\n", "codec", "rate", "score", "sigma", "ratio", "position", "second",
+          "position");
+  for (int i = 0; i < r->nhits; i++) {
+    const LossyHit *h = &r->hits[i];
+    fprintf(out, "  %-7s %6d %6.1f %6.1f %6.2f %9d %7.1f %9d\n", h->codec, h->rate, h->score, votes_sigma(h->log10p),
+            h->ratio, h->offset, h->second, h->second_offset);
+  }
 }
 
 static void print_text(FILE *out, const LossyReport *r) {
@@ -203,12 +228,13 @@ static void print_text(FILE *out, const LossyReport *r) {
   fprintf(out, "\n");
 }
 
-static const char *run_check(FILE *out, const Audio *a, int threads, int json) {
+static const char *run_check(FILE *out, const Audio *a, int threads, int json, int verbose) {
   LossyReport r;
   if (lossy_analyze(a->pcm, a->frames, a->rate, threads, &r))
     return "the check needs at least 10 s of audio at 44.1 kHz or more";
   if (json) print_json(out, &r);
   else print_text(out, &r);
+  if (verbose) print_details(out, &r);
   return 0;
 }
 
@@ -222,7 +248,7 @@ typedef struct {
 static struct {
   Item *items;
   int count, capacity, next, printed, failed;
-  int threads, json, scan, vinyl, many; // many: more than one file, so show the names
+  int threads, json, verbose, scan, vinyl, many; // many: more than one file, so show the names
   pthread_mutex_t lock;
 } job = {.lock = PTHREAD_MUTEX_INITIALIZER};
 
@@ -270,9 +296,11 @@ static void check_file(Item *item, int threads) {
   }
   const char *error = strcmp(item->path, "-") ? read_file(item->path, job.many, &a) : read_wav(stdin, &a);
   if (!error)
-    error = job.vinyl  ? run_vinyl(out, &a, job.json)
+    error = job.vinyl  ? run_vinyl(out, &a, job.json, job.verbose)
             : job.scan ? run_scan(out, &a, threads, job.json)
-                       : run_check(out, &a, threads, job.json);
+                       : run_check(out, &a, threads, job.json, job.verbose);
+  if (!error && job.verbose)
+    fprintf(out, "  input: %d Hz, %ld:%02ld\n", a.rate, a.frames / a.rate / 60, a.frames / a.rate % 60);
   free(a.pcm);
   if (error && job.json) fprintf(out, "{\"error\":\"%s\"}\n", error);
   else if (error) fprintf(out, "error: %s\n", error);
@@ -288,7 +316,7 @@ static void print_item(const Item *item) {
     printf(",%s", item->text + 1);
   } else
     for (char *line = item->text, *end; (end = strchr(line, '\n')); line = end + 1)
-      printf("%s: %.*s\n", item->path, (int)(end - line), line);
+      printf(*line == ' ' ? "%s%.*s\n" : "%s: %.*s\n", *line == ' ' ? "" : item->path, (int)(end - line), line);
   fflush(stdout);
 }
 
@@ -321,6 +349,7 @@ int main(int argc, char **argv) {
     if (options && !strcmp(argv[i], "--")) options = 0;
     else if (options && !strcmp(argv[i], "-t") && i + 1 < argc) job.threads = atoi(argv[++i]);
     else if (options && !strcmp(argv[i], "--json")) job.json = 1;
+    else if (options && !strcmp(argv[i], "--verbose")) job.verbose = 1;
     else if (options && !strcmp(argv[i], "--scan")) job.scan = 1;
     else if (options && !strcmp(argv[i], "--vinyl")) job.vinyl = 1;
     else if (options && argv[i][0] == '-' && argv[i][1]) bad = 1;
@@ -337,7 +366,8 @@ int main(int argc, char **argv) {
       if (add_file(argv[i])) return 1;
     }
   }
-  if (bad || (!job.count && !job.many) || (from_stdin && (job.many || job.count > 1)) || (job.scan && job.vinyl)) {
+  if (bad || (!job.count && !job.many) || (from_stdin && (job.many || job.count > 1)) || (job.scan && job.vinyl) ||
+      (job.json && job.verbose)) {
     fputs(USAGE, stderr);
     return 2;
   }

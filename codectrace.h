@@ -22,6 +22,8 @@ typedef struct {
   int parts;         // stretches (MP3) or blocks (others) with enough sound to judge
   double part_score; // MP3 only: the strongest stretch on its own
   double log10p;     // log10 of the chance that clean audio agrees on one alignment this well; 0 = no evidence
+  double second;     // score of the best other alignment, more than 16 samples away: an earlier encode with the same codec
+  int second_offset;
 } LossyHit;
 
 enum { MP3_MODE_UNKNOWN, MP3_MODE_CBR, MP3_MODE_VBR };
@@ -46,6 +48,10 @@ typedef struct {
 
 // At least 10 s, any sample rate from 44100 Hz. Returns 0, or -1 for unusable input.
 int lossy_analyze(const float *pcm, long frames, int rate, int threads, LossyReport *out);
+// The same, but it does all searches, also after a clear hit, and does not fill `mp3`. For audio that is known to be lossy:
+// the other hits then show an earlier codec.
+int lossy_analyze_all(const float *pcm, long frames, int rate, int threads, LossyReport *out);
+int lossy_hit(const LossyHit *h);         // is this evidence enough on its own?
 const char *lossy_strength(double score); // "weak", "clear" or "very clear"
 
 // ---- Full scan ----
@@ -116,6 +122,9 @@ int votes_agree(const int *offsets, int n, int alignments);
 double votes_log10p(int agree, int n, int alignments, double tries);
 double votes_sigma(double log10p); // the same chance in standard deviations, one-sided
 
+// The highest of n scores that is more than 16 places from `at`, in a circle: a grid leaks up to 12
+// samples to both sides. Returns its position.
+int second_best(const double *r, int n, int at);
 // Adds up parts for each alignment c: e[part * stride + c]. Each alignment loses its `drop` best parts, so that one odd
 // moment (a click, for example) cannot decide the result.
 void trimmed_sum(const double *e, int parts, int stride, int count, int drop, double *out);
